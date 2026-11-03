@@ -2496,6 +2496,79 @@ async function getNav(schemeCode) {
   finally { delete _navInflight[schemeCode]; }
 }
 
+// ─── BENCHMARK IDENTITY (full fund name + ISIN) ──────────────────────────
+// Every benchmark is really an index fund. Results, PNGs and Excel files should
+// say exactly which fund (and ISIN) was used, not just a pill label like
+// "Nifty 500". getNav() caches the API's meta block, so once a benchmark has
+// been used for a calculation its identity is available here synchronously.
+function benchISIN(code) {
+  const m = navCache[code]?.meta;
+  return (m && (m.isin_growth || m.scheme_isin_growth)) || '';
+}
+function benchFullName(code, fallback) {
+  const m = navCache[code]?.meta;
+  return (m && m.scheme_name) || BENCH_CODES[code] || fallback || code;
+}
+function benchIdLabel(code, fallback) {
+  const isin = benchISIN(code);
+  return benchFullName(code, fallback) + (isin ? ' · ISIN: ' + isin : '');
+}
+// Selection line under a benchmark picker: shows the code immediately, then
+// swaps in "full name · ISIN · code" once the fund's meta has loaded.
+function _setBenchSelLabel(el, code, initialText) {
+  if (!el || !code) return;
+  el.dataset.benchCode = code;
+  el.textContent = initialText || ('✓ ' + code);
+  getNav(code).then(() => {
+    if (el.dataset.benchCode !== code) return; // user picked something else meanwhile
+    el.textContent = '✓ ' + benchIdLabel(code) + ' · ' + code;
+  }).catch(() => {});
+}
+
+// Sanity check: each benchmark code must resolve to the index fund its label
+// claims. Catches wrong scheme codes (e.g. a "Nifty 500" pill pointing at an
+// unrelated fund) instead of silently producing wrong alpha. Runs at most once
+// a day per browser; window.auditBenchmarks(true) forces it.
+const BENCH_EXPECT = {
+  '120716': { label: 'Nifty 50',        must: ['nifty 50'],              not: ['next'] },
+  '147666': { label: 'Nifty 100',       must: ['nifty 100'],             not: [] },
+  '147625': { label: 'Nifty 500',       must: ['nifty 500'],             not: ['multicap'] },
+  '143341': { label: 'Nifty Next 50',   must: ['next 50'],               not: [] },
+  '147622': { label: 'Midcap 150',      must: ['midcap 150'],            not: [] },
+  '147623': { label: 'Smallcap 250',    must: ['smallcap 250'],          not: [] },
+  '149343': { label: 'LargeMidcap 250', must: ['large', 'midcap 250'],   not: [] },
+  '152751': { label: 'N500 Multicap',   must: ['500', 'multicap'],       not: [] },
+};
+window.auditBenchmarks = async function(force) {
+  const KEY = 'mf_bench_audit_v1';
+  try {
+    const last = +localStorage.getItem(KEY) || 0;
+    if (!force && Date.now() - last < 24 * 3600 * 1000) return [];
+  } catch (e) {}
+  const problems = [];
+  let checked = 0;
+  await Promise.all(Object.entries(BENCH_EXPECT).map(async ([code, ex]) => {
+    try {
+      await getNav(code);
+      checked++;
+      const actual = navCache[code]?.meta?.scheme_name || '';
+      const nm = actual.toLowerCase();
+      const missing = ex.must.concat(['index', 'direct']).filter(t => !nm.includes(t));
+      const bad = ex.not.filter(t => nm.includes(t));
+      if (!nm || missing.length || bad.length) problems.push({ code, label: ex.label, actual: actual || '(no name returned)' });
+    } catch (e) { /* a network failure isn't a mismatch — skip */ }
+  }));
+  if (checked) { try { localStorage.setItem(KEY, String(Date.now())); } catch (e) {} }
+  if (problems.length) {
+    console.warn('Benchmark audit — codes that do not match their label:', problems);
+    showToast('⚠ Benchmark check: ' + problems.map(p => `${p.label} (${p.code}) → ${p.actual}`).join(' | '), 'error');
+  } else if (force) {
+    showToast(`✓ All ${checked} benchmarks match their labels`, 'success');
+  }
+  return problems;
+};
+setTimeout(() => { window.auditBenchmarks(false); }, 6000);
+
 // ─── API STATUS / CONNECTIVITY DIAGNOSTICS ───────────────────
 // Runs live checks from the current device/network — not from a server —
 // since the whole point is to reflect the actual conditions the person is
@@ -4203,7 +4276,7 @@ window._selectFundRollBench = async function(code, name) {
       const r = calcRollingWindow(bNav, y);
       if (r.median !== null) _fundRollBenchData[y] = r;
     });
-    if (sel) sel.textContent = '✓ ' + code;
+    if (sel) _setBenchSelLabel(sel, code);
     // Re-render rolling section
     const rollEl = document.getElementById('metricContent-rolling');
     if (rollEl && selectedFund) {
@@ -4215,7 +4288,7 @@ window._selectFundRollBench = async function(code, name) {
         const inp2 = document.getElementById('fundRollBenchInput');
         if (inp2) inp2.value = _fundRollBenchName;
         const sel2 = document.getElementById('fundRollBenchSelected');
-        if (sel2) sel2.textContent = '✓ ' + _fundRollBenchCode;
+        if (sel2) _setBenchSelLabel(sel2, _fundRollBenchCode);
       }
     }
   } catch(e) { if (sel) sel.textContent = '✗ error'; }
@@ -4306,7 +4379,7 @@ window._selectFundSIPBench = async function(code, name) {
   const sel = document.getElementById('fundSIPBenchSelected');
   if (inp) inp.value = name.substring(0, 50);
   if (res) res.style.display = 'none';
-  if (sel) sel.textContent = '✓ ' + code;
+  if (sel) _setBenchSelLabel(sel, code);
 
   // Compute benchmark SIP XIRRs
   try {
@@ -4316,7 +4389,7 @@ window._selectFundSIPBench = async function(code, name) {
     const bSIPData = calcSIPYearly(bNavArr);
     _fundSIPBenchXIRRs = {};
     bSIPData.forEach(s => { _fundSIPBenchXIRRs[`${s.years}Y`] = s.xirr; });
-    sel.textContent = '✓ ' + code;
+    _setBenchSelLabel(sel, code);
     // Re-render SIP section with benchmark data
     const sipEl = document.getElementById('metricContent-sip');
     if (sipEl && selectedFund) {
@@ -4330,7 +4403,7 @@ window._selectFundSIPBench = async function(code, name) {
         const inp2 = document.getElementById('fundSIPBenchInput');
         if (inp2) inp2.value = _fundSIPBenchName.substring(0, 50);
         const sel2 = document.getElementById('fundSIPBenchSelected');
-        if (sel2) sel2.textContent = '✓ ' + _fundSIPBenchCode;
+        if (sel2) _setBenchSelLabel(sel2, _fundSIPBenchCode);
       }
     }
   } catch(e) {
@@ -4837,12 +4910,12 @@ function renderRiskSection(risk) {
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <select class="input-field" id="riskBenchSelect" style="min-width:260px;">
         <option value="">-- Select Benchmark --</option>
-        <option value="120503">Nifty 500 - Motilal Oswal Direct</option>
+        <option value="147625">Nifty 500 - Motilal Oswal Direct</option>
         <option value="120716">Nifty 50 - UTI Direct Growth</option>
-        <option value="125497">Nifty 500 Multicap - HDFC 50:25:25</option>
-        <option value="120841">Nifty Next 50 - UTI Regular</option>
+        <option value="152751">Nifty 500 Multicap - Navi 50:25:25</option>
+        <option value="143341">Nifty Next 50 - UTI Direct</option>
         <option value="147622">Nifty Midcap 150 - Motilal Oswal</option>
-        <option value="118778">Nifty Smallcap 250 - Nippon India</option>
+        <option value="147623">Nifty Smallcap 250 - Motilal Oswal</option>
         <option value="149343">Nifty LargeMidcap 250 - Edelweiss</option>
       </select>
       <button class="btn btn-primary" onclick="loadRiskBenchmark()">Load / Change</button>
@@ -5301,12 +5374,12 @@ async function loadCompareWatchlist() {
 
 // ─── SHARED SLOT SYSTEM ─────────────────────────────────
 const BENCH_CODES = {
-  '120503': 'Motilal Oswal Nifty 500 Index Direct',
+  '147625': 'Motilal Oswal Nifty 500 Index Direct',
   '120716': 'UTI Nifty 50 Index Direct Growth',
-  '125497': 'HDFC Nifty 500 Multicap 50:25:25 Direct',
-  '120841': 'UTI Nifty Next 50 Regular Growth',
+  '152751': 'Navi Nifty 500 Multicap 50:25:25 Index Direct',
+  '143341': 'UTI Nifty Next 50 Index Direct Growth',
   '147622': 'Motilal Oswal Nifty Midcap 150 Direct',
-  '118778': 'Nippon India Nifty Smallcap 250 Direct',
+  '147623': 'Motilal Oswal Nifty Smallcap 250 Index Direct',
   '149343': 'Edelweiss Nifty LargeMidcap 250 Direct',
   '147666': 'Axis Nifty 100 Index Direct Growth',
 };
@@ -5433,10 +5506,12 @@ async function loadBenchmark(benchCode, startDate, endDate, amt, mode) {
   try {
     const bData = await getNav(benchCode);
     const bNavArr = bData.data.map(n => ({ date: parseDate(n.date), nav: parseFloat(n.nav) })).filter(n => !isNaN(n.nav)).reverse();
-    const bName = BENCH_CODES[benchCode] || bData.meta?.scheme_name || benchCode;
+    const bName = benchFullName(benchCode);
+    const bIsin = benchISIN(benchCode);
+    const bLabel = benchIdLabel(benchCode);
     if (mode === 'sip') {
       const bCF = buildSIPCashflows(bNavArr, startDate, endDate, amt);
-      return { xirr: calcXIRR(bCF), finalVal: bCF[bCF.length-1].amount, invested: bCF.filter(c=>c.amount<0).length*amt, name: bName, navArr: bNavArr, cf: bCF };
+      return { xirr: calcXIRR(bCF), finalVal: bCF[bCF.length-1].amount, invested: bCF.filter(c=>c.amount<0).length*amt, name: bName, isin: bIsin, label: bLabel, navArr: bNavArr, cf: bCF };
     } else if (mode === 'ptp') {
       const sn = closestNav(bNavArr, startDate);
       const en = closestNav(bNavArr, endDate);
@@ -5444,9 +5519,9 @@ async function loadBenchmark(benchCode, startDate, endDate, amt, mode) {
       const years = (en.date - sn.date) / (365.25*86400000);
       const abs = (en.nav/sn.nav - 1)*100;
       const cagr = years >= 1 ? (Math.pow(en.nav/sn.nav, 1/years)-1)*100 : abs;
-      return { cagr, abs, years, startNav: sn.nav, endNav: en.nav, name: bName, navArr: bNavArr };
+      return { cagr, abs, years, startNav: sn.nav, endNav: en.nav, name: bName, isin: bIsin, label: bLabel, navArr: bNavArr };
     } else if (mode === 'rolling') {
-      return { navArr: bNavArr, name: bName };
+      return { navArr: bNavArr, name: bName, isin: bIsin, label: bLabel };
     }
   } catch(e) { return null; }
 }
@@ -5461,7 +5536,7 @@ function summaryBoxes(boxes) {
     </div>`).join('')}</div>`;
 }
 
-function resultsTable(cols, rows, note, tableId, title) {
+function resultsTable(cols, rows, note, tableId, title, benchLabelTxt) {
   const tid = tableId || ('tbl_'+Math.random().toString(36).slice(2,7));
   const wrapId = tid + '-snap';
   const exportTitle = title || 'MF_Research_Export';
@@ -5475,7 +5550,8 @@ function resultsTable(cols, rows, note, tableId, title) {
     <button class="btn-export btn-export-xlsx" onclick="exportTableXLSX('${tid}','${exportTitle}')">⬇ Excel</button>
     <button class="btn-export btn-export-png"  onclick="exportSnapshotPNG('${wrapId}','${exportTitle}')">⬇ PNG</button>
   </div>
-  <div class="compare-table-wrap"><table class="compare-table" style="min-width:560px;" id="${tid}">
+  ${benchLabelTxt ? `<div style="font-family:var(--mono);font-size:10px;color:var(--text2);margin:0 0 8px;padding:6px 10px;border:1px solid var(--border2);border-radius:6px;display:inline-block;max-width:100%;">BENCHMARK · <span style="color:var(--text);font-weight:600;">${benchLabelTxt}</span></div>` : ''}
+  <div class="compare-table-wrap"><table class="compare-table" style="min-width:560px;" id="${tid}"${benchLabelTxt ? ` data-bench="${String(benchLabelTxt).replace(/"/g,'&quot;')}"` : ''}>
     <thead><tr>${header}</tr></thead>
     <tbody>${rows}</tbody></table></div>
     ${note ? `<div style="font-size:10px;color:var(--text3);font-family:var(--mono);margin-top:8px;">${note}</div>` : ''}</div>`;
@@ -5613,7 +5689,7 @@ window.calcSIP = async function() {
     const freqLabel = freqLabels[frequency] || frequency;
     const summary = summaryBoxes([
       {label:'SIP Amount', value:`₹${amt.toLocaleString('en-IN')}`, sub:`${freqLabel} · ${results[0]?.installments||'—'} instalments · ${startStr} → ${endStr}`, color:'var(--text)'},
-      ...(bench ? [{label:'Benchmark XIRR', value:`${bench.xirr.toFixed(2)}%`, sub:bench.name.substring(0,38), color:'var(--text2)'}] : []),
+      ...(bench ? [{label:'Benchmark XIRR', value:`${bench.xirr.toFixed(2)}%`, sub:bench.label, color:'var(--text2)'}] : []),
       {label:'Best XIRR 🥇', value:`${bestXirr.toFixed(2)}%`, sub:okR.find(r=>r.xirr===bestXirr)?.name?.substring(0,35)||'', color:'var(--positive)'},
       {label:'Worst XIRR', value:`${worstXirr.toFixed(2)}%`, sub:okR.find(r=>r.xirr===worstXirr)?.name?.substring(0,35)||'', color: worstXirr<0?'var(--danger)':'var(--warn)'},
     ]);
@@ -5675,7 +5751,7 @@ window.calcSIP = async function() {
       <tr id="sipcalc-txn-${r.code}" style="display:none;"><td colspan="${bench?7:6}" style="padding:0;"></td></tr>`;
     }).join('');
     const cols = [{label:'Fund',left:true,nosort:true},{label:'XIRR'},{label:'Invested'},{label:'Final Value'},{label:'Gain/Loss'},{label:'Abs Return'},...(bench?[{label:'Alpha'}]:[])];
-    const tableHTML = resultsTable(cols, tableRows, `* ${freqLabel} SIP · XIRR via Newton-Raphson${bench ? ' · Alpha column in expanded instalment view = per-instalment fund return minus benchmark return' : ''}`, 'sipcalc-tbl', 'SIP_Comparison');
+    const tableHTML = resultsTable(cols, tableRows, `* ${freqLabel} SIP · XIRR via Newton-Raphson${bench ? ' · Alpha column in expanded instalment view = per-instalment fund return minus benchmark return' : ''}`, 'sipcalc-tbl', 'SIP_Comparison', benchCode ? benchIdLabel(benchCode) : '');
     // Repoint resultsTable's built-in PNG button to capture the full snapshot
     // (summary cards + table) instead of just the table, since we have both here.
     const tableHTMLWithPng = tableHTML.replace(
@@ -5683,7 +5759,7 @@ window.calcSIP = async function() {
       '<button class="btn-export btn-export-png" onclick="window.sipCalcExportPNG()">⬇ PNG</button>'
     );
     resultEl.innerHTML = `<div id="sipcalc-snapshot">${anomalyBanner}${summary}${tableHTMLWithPng}</div>`;
-    window._sipCalcSnapshotMeta = `${freqLabel} SIP · ₹${amt.toLocaleString('en-IN')} · ${startStr} → ${endStr}${bench ? ' · vs ' + bench.name : ''}`;
+    window._sipCalcSnapshotMeta = `${freqLabel} SIP · ₹${amt.toLocaleString('en-IN')} · ${startStr} → ${endStr}${bench ? ' · vs ' + bench.label : ''}`;
     window._sipCalcSnapshotFile = `SIP-Comparison_${new Date().toISOString().split('T')[0]}`;
   } catch(e) { resultEl.innerHTML = `<div style="color:var(--danger);font-family:var(--mono);font-size:12px;padding:12px;">${e.message}</div>`; }
 }
@@ -5785,7 +5861,7 @@ window.calcPTPMulti = async function() {
     const summary = summaryBoxes([
       {label:'Period', value:`${yrs.toFixed(1)}Y`, sub:`${fromStr} → ${toStr}`, color:'var(--text)'},
       {label:'Lump Sum', value:`₹${(lumpsum/1000).toFixed(0)}K`, sub:'invested amount', color:'var(--text)'},
-      ...(bench?[{label:'Benchmark CAGR', value:`${bench.cagr.toFixed(2)}%`, sub:bench.name.substring(0,38), color:'var(--text2)'}]:[]),
+      ...(bench?[{label:'Benchmark CAGR', value:`${bench.cagr.toFixed(2)}%`, sub:bench.label, color:'var(--text2)'}]:[]),
       {label:'Best CAGR 🥇', value:`${bestCagr.toFixed(2)}%`, sub:okR.find(r=>r.cagr===bestCagr)?.name?.substring(0,35)||'', color:'var(--accent2)'},
       {label:'Worst CAGR', value:`${worstCagr.toFixed(2)}%`, sub:okR.find(r=>r.cagr===worstCagr)?.name?.substring(0,35)||'', color:worstCagr<0?'var(--danger)':'var(--warn)'},
     ]);
@@ -5837,7 +5913,7 @@ window.calcPTPMulti = async function() {
         <div style="margin-top:6px;">${rows}${more}</div>
       </div>`;
     }
-    resultEl.innerHTML = ptpAnomalyBanner + summary + resultsTable(cols, tableRows, '* Sorted by CAGR desc · CAGR for periods ≥1Y, Abs return for <1Y');
+    resultEl.innerHTML = ptpAnomalyBanner + summary + resultsTable(cols, tableRows, '* Sorted by CAGR desc · CAGR for periods ≥1Y, Abs return for <1Y', null, null, benchCode ? benchIdLabel(benchCode) : '');
   } catch(e) { resultEl.innerHTML = `<div style="color:var(--danger);font-family:var(--mono);font-size:12px;padding:12px;">${e.message}</div>`; }
 }
 
@@ -5862,7 +5938,7 @@ window._selectBench = function(tab, code, name) {
   const sel = document.getElementById(tab + 'BenchSelected');
   if (inp) inp.value = name.substring(0, 55);
   if (res) res.style.display = 'none';
-  if (sel) sel.textContent = '✓ ' + code;
+  if (sel) _setBenchSelLabel(sel, code);
 };
 
 function initBenchSearch(tab) {
@@ -5916,7 +5992,7 @@ window._selectRollingBenchPill = function(idx) {
   const inp = document.getElementById('rollingBenchInput');
   const sel = document.getElementById('rollingBenchSelected');
   if (inp) inp.value = pill.label;
-  if (sel) sel.textContent = '✓ ' + pill.code;
+  if (sel) _setBenchSelLabel(sel, pill.code);
 };
 
 window.clearRollingBench = function() {
@@ -5970,19 +6046,19 @@ window._selectRollingBench = function(code, name) {
   const sel = document.getElementById('rollingBenchSelected');
   if (inp) inp.value = name.substring(0,55);
   if (res) res.style.display = 'none';
-  if (sel) sel.textContent = '✓ ' + code;
+  if (sel) _setBenchSelLabel(sel, code);
 };
 
 // ─── SHARED BENCHMARK PILLS ──────────────────────────────
 const SHARED_BENCH_PILLS = [
   { label:'Nifty 50',        code:'120716' },
   { label:'Nifty 100',       code:'147666' },
-  { label:'Nifty 500',       code:'120503' },
+  { label:'Nifty 500',       code:'147625' },
   { label:'Nifty Next 50',   code:'143341' },
   { label:'Midcap 150',      code:'147622' },
-  { label:'Smallcap 250',    code:'118778' },
+  { label:'Smallcap 250',    code:'147623' },
   { label:'LargeMidcap 250', code:'149343' },
-  { label:'N500 Multicap',   code:'152778' },
+  { label:'N500 Multicap',   code:'152751' },
 ];
 
 function benchPillsHTML(tab) {
@@ -6017,7 +6093,7 @@ window._selectSharedBenchPill = function(tab, idx) {
   const inp = document.getElementById(tab + 'BenchInput');
   const sel = document.getElementById(tab + 'BenchSelected');
   if (inp) inp.value = pill.label;
-  if (sel) sel.textContent = '✓ ' + pill.code;
+  if (sel) _setBenchSelLabel(sel, pill.code);
 };
 
 // ─── ROLLING TYPE TOGGLE ─────────────────────────────────
@@ -6360,7 +6436,7 @@ window.calcRollingMulti = async function() {
           <canvas id="rollingChartCanvas"></canvas>
         </div>
       </div>`;
-    resultEl.innerHTML = thinGlobalWarn + benchWarnBanner + fromBanner + summary + chartHtml + resultsTable(cols, tableRows, tableNote);
+    resultEl.innerHTML = thinGlobalWarn + benchWarnBanner + fromBanner + summary + chartHtml + resultsTable(cols, tableRows, tableNote, null, null, benchCode ? benchIdLabel(benchCode) : '');
 
     // ── Draw rolling chart ──
     const CHART_COLORS = ['#f0b429','#00c48c','#4e9af1','#ff9933','#c084fc','#fb7185','#34d399'];
@@ -6922,7 +6998,7 @@ window.calcStepUpSIP = async function() {
     ];
 
     resultEl.innerHTML = summaryHTML + resultsTable(cols, tableRows,
-      `* Step-up +${stepUpPct}% applied on 1st Jan each year · Extra Corpus = Step-Up Value − Flat Value · XIRR Uplift = Step-Up XIRR − Flat XIRR`);
+      `* Step-up +${stepUpPct}% applied on 1st Jan each year · Extra Corpus = Step-Up Value − Flat Value · XIRR Uplift = Step-Up XIRR − Flat XIRR`, null, null, benchCode ? benchIdLabel(benchCode) : '');
 
   } catch(e) { resultEl.innerHTML = `<div style="color:var(--danger);font-family:var(--mono);font-size:12px;padding:12px;">${e.message}</div>`; }
 }
@@ -7710,7 +7786,7 @@ window.calcLumpSIP = async function() {
       const bCF = buildCustomCF(bNav, activeLumps, activeLegs, valDate);
       if (bCF) {
         const bInvested = Math.abs(bCF.filter(c=>c.amount<0).reduce((s,c)=>s+c.amount,0));
-        bench = { xirr: calcXIRR(bCF), finalVal: bCF[bCF.length-1].amount, invested: bInvested, name: _benchState['lumpsip'].name || benchCode };
+        bench = { xirr: calcXIRR(bCF), finalVal: bCF[bCF.length-1].amount, invested: bInvested, name: benchFullName(benchCode, _benchState['lumpsip'].name), label: benchIdLabel(benchCode, _benchState['lumpsip'].name) };
       }
     } catch(e) {}
   }
@@ -7746,7 +7822,7 @@ window.calcLumpSIP = async function() {
 
   const summary = summaryBoxes([
     { label:'Strategy', value: stratLines.join(' + '), sub: valDate ? 'Valuation: '+fmtDate(valDate) : 'Valuation: latest NAV', color:'var(--text)' },
-    ...(bench ? [{ label:'Benchmark XIRR', value: bench.xirr.toFixed(2)+'%', sub: bench.name.substring(0,38), color:'var(--text2)' }] : []),
+    ...(bench ? [{ label:'Benchmark XIRR', value: bench.xirr.toFixed(2)+'%', sub: bench.label, color:'var(--text2)' }] : []),
     ...(okR.length ? [{ label:'Best XIRR 🥇', value: best.toFixed(2)+'%', sub: okR.find(r=>r.xirr===best)?.name?.substring(0,35)||'', color:'var(--positive)' }] : []),
     ...(okR.length ? [{ label:'Total Invested', value: fmtAmt(okR[0]?.invested||0), sub:'Same for all funds', color:'var(--text)' }] : []),
   ]);
@@ -7820,7 +7896,7 @@ window.calcLumpSIP = async function() {
     </div>`).join('');
 
   resultEl.innerHTML = summary
-    + resultsTable(cols, rows, '* XIRR on all cashflows combined · Gain = Final Value − Total Invested')
+    + resultsTable(cols, rows, '* XIRR on all cashflows combined · Gain = Final Value − Total Invested', null, null, benchCode ? benchIdLabel(benchCode) : '')
     + `<div style="margin-top:8px;font-size:11px;font-family:var(--mono);color:var(--text3);">📋 Cashflow tables (click to expand):</div>`
     + cfTables;
 }
@@ -8372,7 +8448,7 @@ window.buildScorecard = async function() {
     try {
       const bData = await getNav(benchCode);
       benchNavArr = bData.data.map(n=>({date:parseDate(n.date),nav:parseFloat(n.nav)})).filter(n=>!isNaN(n.nav)).reverse();
-      benchName = BENCH_CODES[benchCode] || bData.meta?.scheme_name || benchCode;
+      benchName = benchIdLabel(benchCode);
     } catch(e) {}
   }
 
@@ -8529,7 +8605,7 @@ window.buildScorecard = async function() {
       <th onclick="sortGenericTable('${scTid}',25)" style="cursor:pointer;border-left:1px solid var(--border);">From High <span style="opacity:0.4;font-size:9px;">⇅</span></th>
     </tr>`;
 
-  const benchNote = benchNavArr ? `vs ${benchName.substring(0,40)}` : 'No benchmark selected';
+  const benchNote = benchNavArr ? `vs ${benchName}` : 'No benchmark selected';
   const scWrapId = scTid + '-snap';
 
   resultEl.innerHTML = `
@@ -8665,7 +8741,7 @@ window.buildCatHeatmap = async function() {
 
   // Benchmark row
   const benchRow = benchCode ? `<tr style="background:rgba(255,255,255,0.03);">
-    <td style="text-align:left;font-size:11px;color:var(--text2);font-family:var(--mono);white-space:nowrap;padding:6px 10px;">Benchmark<div style="font-size:9px;color:var(--text3);">${BENCH_CODES[benchCode]?.substring(0,30)||benchCode}</div></td>
+    <td style="text-align:left;font-size:11px;color:var(--text2);font-family:var(--mono);white-space:nowrap;padding:6px 10px;">Benchmark<div style="font-size:9px;color:var(--text3);">${benchIdLabel(benchCode)}</div></td>
     ${months.map(m=>heatCell(benchMonthly[`${m.year}-${m.month}`],true,false)).join('')}
   </tr>` : '';
 
@@ -9402,6 +9478,8 @@ function tableToData(tableId) {
 window.exportTableCSV = function(tableId, filename) {
   const data = tableToData(tableId);
   if (!data) return;
+  const _bench = document.getElementById(tableId)?.dataset.bench;
+  if (_bench) data.unshift(['Benchmark', _bench], []);
   const csv = data.map(row =>
     row.map(cell => {
       const escaped = String(cell).replace(/"/g, '""');
@@ -9422,16 +9500,21 @@ window.exportTableXLSX = function(tableId, filename) {
   if (typeof XLSX === 'undefined') { showToast('Excel library not loaded yet, try again', 'error'); return; }
   const data = tableToData(tableId);
   if (!data) return;
+  // Benchmark identity (full fund name + ISIN) goes above the table.
+  const _bench = document.getElementById(tableId)?.dataset.bench;
+  const pre = _bench ? 2 : 0;
+  if (_bench) data.unshift(['Benchmark', _bench], []);
   const ws = XLSX.utils.aoa_to_sheet(data);
-  // Auto column widths
-  const colWidths = data[0].map((_, ci) => ({
-    wch: Math.min(40, Math.max(10, ...data.map(row => String(row[ci]||'').length)))
+  // Auto column widths (from the table itself, not the benchmark line)
+  const body = data.slice(pre);
+  const colWidths = body[0].map((_, ci) => ({
+    wch: Math.min(40, Math.max(10, ...body.map(row => String(row[ci]||'').length)))
   }));
   ws['!cols'] = colWidths;
   // Style header row (bold)
   const range = XLSX.utils.decode_range(ws['!ref']);
   for (let c = range.s.c; c <= range.e.c; c++) {
-    const cellAddr = XLSX.utils.encode_cell({ r: 0, c });
+    const cellAddr = XLSX.utils.encode_cell({ r: pre, c });
     if (!ws[cellAddr]) continue;
     ws[cellAddr].s = { font: { bold: true }, fill: { fgColor: { rgb: 'FF1A2335' } } };
   }
@@ -9585,7 +9668,7 @@ window._csrSelectPill = function(idx) {
   const sel = document.getElementById(`csrpill-${idx}`);
   if (sel) { sel.style.background = 'var(--accent)'; sel.style.color = '#000'; sel.style.borderColor = 'var(--accent)'; }
   const lbl = document.getElementById('csr-bench-label');
-  if (lbl) lbl.textContent = '✓ ' + p.label;
+  if (lbl) _setBenchSelLabel(lbl, p.code, '✓ ' + p.label);
 };
 _csrRenderPills();
 
@@ -9875,7 +9958,7 @@ window.runCSR = async function() {
         <span style="color:var(--accent);font-weight:700;">${catLabel}</span>
         · ${planLabel} · ${years}Y SIP · ₹${(amt/1000).toFixed(0)}K/mo
         · <span style="color:var(--positive);">${results.length} funds</span>
-        ${hasBench ? `· vs <span style="color:var(--accent);">${_csrBenchName}</span>` : ''}
+        ${hasBench ? `· vs <span style="color:var(--accent);">${benchIdLabel(_csrBenchCode, _csrBenchName)}</span>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:12px;">
         <div style="font-size:10px;font-family:var(--mono);color:var(--text3);">
@@ -9930,7 +10013,7 @@ window.runCSR = async function() {
     </div>`;
 
   // Store snapshot metadata for export
-  window._csrSnapshotMeta = `${catLabel} · ${planLabel} · ${years}Y SIP · ₹${(amt/1000).toFixed(0)}K/mo${hasBench ? ' · vs ' + _csrBenchName : ''} · ${displayStart.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})} → ${displayEnd.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}`;
+  window._csrSnapshotMeta = `${catLabel} · ${planLabel} · ${years}Y SIP · ₹${(amt/1000).toFixed(0)}K/mo${hasBench ? ' · vs ' + benchIdLabel(_csrBenchCode, _csrBenchName) : ''} · ${displayStart.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})} → ${displayEnd.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}`;
   window._csrSnapshotFile = `${catLabel.replace(/\s+/g,'-')}_${years}Y_SIP_${new Date().toISOString().split('T')[0]}`;
 
   statusEl.textContent = `✓ ${results.length} funds ranked`;
@@ -10721,15 +10804,21 @@ setTimeout(() => { swpRenderBuckets(); }, 750);
 
 // ── WATCHLIST MONITOR ─────────────────────────────────────────────────────────
 
+// Old/wrong benchmark codes -> verified index-fund codes (checked by name in the NAV Data tab).
+const BENCH_CODE_FIXES = {
+  '120503': '147625', // Nifty 500      -> Motilal Oswal Nifty 500 Index Direct
+  '118778': '147623', // Smallcap 250   -> Motilal Oswal Nifty Smallcap 250 Index Direct
+  '152778': '152751', // N500 Multicap  -> Navi Nifty 500 Multicap 50:25:25 Index Direct
+};
 const WL_BENCH_PILLS = [
   { label:'Nifty 50',        code:'120716' },
   { label:'Nifty 100',       code:'147666' },
-  { label:'Nifty 500',       code:'120503' },
+  { label:'Nifty 500',       code:'147625' },
   { label:'Nifty Next 50',   code:'143341' },
   { label:'Midcap 150',      code:'147622' },
-  { label:'Smallcap 250',    code:'118778' },
+  { label:'Smallcap 250',    code:'147623' },
   { label:'LargeMidcap 250', code:'149343' },
-  { label:'N500 Multicap',   code:'152778' },
+  { label:'N500 Multicap',   code:'152751' },
 ];
 
 let _wlAddCode = '', _wlAddName = '', _wlAddBenchCode = '', _wlAddBenchName = '';
@@ -10916,6 +11005,11 @@ async function loadWatchlistMonitor() {
   document.querySelectorAll('#page-compare .sub-tab').forEach((t,i) => t.classList.toggle('active', i===0));
 
   const items = Object.values(watchlist).sort((a,b) => a.addedAt - b.addedAt);
+  // Watchlist entries keep the benchmark code they were saved with. Entries
+  // saved while "Nifty 500" pointed at the wrong scheme (120503) would keep
+  // comparing against that fund forever, so remap known-bad codes when reading
+  // (in memory only — nothing is rewritten in Firestore).
+  items.forEach(f => { if (BENCH_CODE_FIXES[f.benchCode]) f.benchCode = BENCH_CODE_FIXES[f.benchCode]; });
   const addHTML = wlMonitorAddPanelHTML();
 
   if (!items.length) {
@@ -11919,7 +12013,7 @@ window.cptprSelectBench = function(idx, code, label) {
   document.querySelectorAll('[id^="cptpr-bp-"]').forEach((b, i) =>
     b.classList.toggle('active', i === idx));
   const lbl = document.getElementById('cptprBenchLabel');
-  if (lbl) { lbl.textContent = `✓ ${label}`; lbl.style.color = 'var(--accent)'; }
+  if (lbl) { _setBenchSelLabel(lbl, code, `✓ ${label}`); lbl.style.color = 'var(--accent)'; }
 };
 
 function cptprPeriodMonths(p) {
@@ -12094,7 +12188,7 @@ window.runCPTPR = async function() {
 
   results.sort((a, b) => b.pct - a.pct);
   const periodLabel = (custS && custE) ? 'Custom' : asOnVal ? `${_cptprPeriod} (As On ${new Date(asOnVal).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})})` : _cptprPeriod;
-  _cptprResults = { results, benchReturn, catVal, plan, amt, startDate, endDate, period: _cptprPeriod, periodLabel, benchName: _cptprBenchName, cptprAmbiguousCount, cptprBonusCount, noRangeDataNames, fetchErrNames };
+  _cptprResults = { results, benchReturn, catVal, plan, amt, startDate, endDate, period: _cptprPeriod, periodLabel, benchName: _cptprBenchCode ? benchIdLabel(_cptprBenchCode, _cptprBenchName) : _cptprBenchName, cptprAmbiguousCount, cptprBonusCount, noRangeDataNames, fetchErrNames };
   statusEl.textContent = `✓ ${results.length} funds ranked`;
   cptprRenderResults(_cptprResults);
 };
