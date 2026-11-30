@@ -2496,6 +2496,96 @@ async function getNav(schemeCode) {
   finally { delete _navInflight[schemeCode]; }
 }
 
+// ─── ALPHA TREND: is the outperformance recent, or old and fading? ──────────
+// XIRR alpha is one number for the whole period. It can't tell you whether a
+// fund earned its lead early and has been giving it back, or only pulled ahead
+// recently. This tracks (fund return − benchmark return) since the start date,
+// in percentage points, along the whole period:
+//   • peak lead and when it happened, and how much of it has been given back
+//   • alpha over the most recent window (last 6M, shorter for short periods)
+//   • how much of today's lead existed two-thirds of the way through
+// and turns that into a verdict. Needs fund + benchmark NAV arrays (ascending).
+function calcAlphaTrend(fNav, bNav, start, end) {
+  if (!fNav || !bNav || !fNav.length || !bNav.length || !start || !end) return null;
+  const s = start.getTime(), e = end.getTime();
+  const pts = [];
+  let j = 0;
+  for (const f of fNav) {
+    const t = f.date.getTime();
+    if (t < s || t > e) continue;
+    while (j + 1 < bNav.length && bNav[j + 1].date.getTime() <= t) j++;
+    if (bNav[j].date.getTime() > t) continue; // benchmark has no NAV yet on/before this date
+    pts.push({ t, f: f.nav, b: bNav[j].nav });
+  }
+  if (pts.length < 20) return null;
+  const f0 = pts[0].f, b0 = pts[0].b;
+  const D = pts.map(p => ((p.f / f0 - 1) - (p.b / b0 - 1)) * 100); // lead over benchmark since start, pp
+  const last = pts.length - 1;
+  const total = D[last];
+
+  let peakI = 0;
+  for (let i = 1; i <= last; i++) if (D[i] > D[peakI]) peakI = i;
+  const peak = D[peakI];
+  const giveBack = peak - total;
+
+  const idxAtOrBefore = tMs => { let k = 0; for (let i = 0; i <= last; i++) { if (pts[i].t <= tMs) k = i; else break; } return k; };
+  const windowAlpha = months => {
+    const wStart = safeMonthSub(new Date(pts[last].t), months).getTime();
+    if (wStart < pts[0].t) return null; // period shorter than the window
+    const w = pts[idxAtOrBefore(wStart)], en = pts[last];
+    return ((en.f / w.f - 1) - (en.b / w.b - 1)) * 100;
+  };
+
+  const periodMonths = (pts[last].t - pts[0].t) / (30.4375 * 86400000);
+  const recentM = Math.max(2, Math.min(6, Math.floor(periodMonths / 3)));
+  const recent = windowAlpha(recentM);
+  const w3 = windowAlpha(3), w6 = windowAlpha(6), w12 = windowAlpha(12);
+  const dMid = D[idxAtOrBefore(pts[0].t + (pts[last].t - pts[0].t) * (2 / 3))];
+
+  let verdict, label, color, meaning;
+  if (total > 1) {
+    if (recent !== null && recent < -1 && giveBack >= Math.max(3, 0.25 * peak)) {
+      verdict = 'faded';     label = 'Faded';         color = '#f05c78';
+      meaning = 'Led earlier, but has lost much of that lead recently';
+    } else if (recent !== null && recent < -1) {
+      verdict = 'softening'; label = 'Softening';     color = '#e8aa2e';
+      meaning = 'Still ahead overall, but trailing the benchmark recently';
+    } else if (total > 2 && dMid <= 0.4 * total) {
+      verdict = 'recent';    label = 'Recent-driven'; color = '#6ea8fe';
+      meaning = 'Most of the lead was built in the last third of the period';
+    } else {
+      verdict = 'sustained'; label = 'Sustained';     color = '#2dd4a0';
+      meaning = 'Lead built earlier and still holding';
+    }
+  } else if (recent !== null && recent > 1) {
+    verdict = 'recovering';  label = 'Recovering';    color = '#4fd1d9';
+    meaning = 'Behind or level overall, but ahead of the benchmark recently';
+  } else {
+    verdict = 'lagging';     label = 'Lagging';       color = '#f05c78';
+    meaning = 'Behind the benchmark, and not catching up recently';
+  }
+  return { total, peak, peakDate: new Date(pts[peakI].t), giveBack, recent, recentM, w3, w6, w12, verdict, label, color, meaning };
+}
+
+// Table cell for the "Alpha Trend" column. Visible text (label + two numbers)
+// is what ends up in PNG / Excel; the tooltip carries the full breakdown.
+function alphaTrendTD(t, style) {
+  if (!t) return `<td style="${style}color:var(--text2);">—</td>`;
+  const pp = v => v === null || v === undefined ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1);
+  const pk = t.peakDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+  const tip = `${t.meaning}. Fund return − benchmark return since start (pp): now ${pp(t.total)}`
+    + ` · peak ${pp(t.peak)} (${pk}), gave back ${t.giveBack.toFixed(1)}`
+    + ` · last 3M ${pp(t.w3)} · 6M ${pp(t.w6)} · 12M ${pp(t.w12)}`;
+  return `<td style="${style}white-space:normal;text-align:left;min-width:120px;" title="${tip}">
+    <div style="font-weight:700;color:${t.color};">${t.label}</div>
+    <div style="font-size:9px;font-weight:400;color:var(--text2);margin-top:1px;">last ${t.recentM}M ${pp(t.recent)} · peak ${pp(t.peak)}</div>
+  </td>`;
+}
+const ALPHA_TREND_NOTE = 'Alpha Trend: tracks fund return − benchmark return since the start date. '
+  + 'Sustained = lead built earlier and holding · Recent-driven = most of the lead came in the last third of the period · '
+  + 'Softening = still ahead but trailing lately · Faded = led earlier, lost much of it recently · '
+  + 'Recovering = behind overall but ahead lately · Lagging = behind and not catching up. Numbers are percentage points (peak = best lead so far).';
+
 // ─── BENCHMARK IDENTITY (full fund name + ISIN) ──────────────────────────
 // Every benchmark is really an index fund. Results, PNGs and Excel files should
 // say exactly which fund (and ISIN) was used, not just a pill label like
@@ -5679,7 +5769,8 @@ window.calcSIP = async function() {
         const finalVal = cf[cf.length-1].amount;
         const gain = finalVal - invested;
         const alpha = bench ? xirr - bench.xirr : null;
-        results.push({name:slot.name,code:slot.code,xirr,invested,finalVal,gain,alpha,installments:cf.length-1,cf,anomalies,ok:true});
+        const trend = bench ? calcAlphaTrend(navArr, bench.navArr, startD, endD) : null;
+        results.push({name:slot.name,code:slot.code,xirr,invested,finalVal,gain,alpha,trend,installments:cf.length-1,cf,anomalies,ok:true});
       } catch(e) { results.push({name:slot.name,code:slot.code,ok:false,error:e.message}); }
     }
     results.sort((a,b)=>(b.xirr||0)-(a.xirr||0));
@@ -5747,11 +5838,12 @@ window.calcSIP = async function() {
         <td style="font-family:var(--mono);font-size:11px;color:${r.gain>0?'var(--positive)':'var(--negative)'};">${r.gain>0?'+':''}${fmtV(r.gain)}</td>
         <td style="font-family:var(--mono);font-size:11px;color:${r.gain>0?'var(--positive)':'var(--negative)'};">${((r.gain/r.invested)*100).toFixed(1)}%</td>
         ${bench?`<td style="font-family:var(--mono);font-size:12px;font-weight:600;color:${r.alpha>0?'var(--positive)':'var(--negative)'};">${r.alpha>0?'+':''}${r.alpha.toFixed(2)}%</td>`:''}
+        ${bench?alphaTrendTD(r.trend, 'font-family:var(--mono);font-size:11px;'):''}
       </tr>
-      <tr id="sipcalc-txn-${r.code}" style="display:none;"><td colspan="${bench?7:6}" style="padding:0;"></td></tr>`;
+      <tr id="sipcalc-txn-${r.code}" style="display:none;"><td colspan="${bench?8:6}" style="padding:0;"></td></tr>`;
     }).join('');
-    const cols = [{label:'Fund',left:true,nosort:true},{label:'XIRR'},{label:'Invested'},{label:'Final Value'},{label:'Gain/Loss'},{label:'Abs Return'},...(bench?[{label:'Alpha'}]:[])];
-    const tableHTML = resultsTable(cols, tableRows, `* ${freqLabel} SIP · XIRR via Newton-Raphson${bench ? ' · Alpha column in expanded instalment view = per-instalment fund return minus benchmark return' : ''}`, 'sipcalc-tbl', 'SIP_Comparison', benchCode ? benchIdLabel(benchCode) : '');
+    const cols = [{label:'Fund',left:true,nosort:true},{label:'XIRR'},{label:'Invested'},{label:'Final Value'},{label:'Gain/Loss'},{label:'Abs Return'},...(bench?[{label:'Alpha'},{label:'Alpha Trend'}]:[])];
+    const tableHTML = resultsTable(cols, tableRows, `* ${freqLabel} SIP · XIRR via Newton-Raphson${bench ? ' · Alpha column in expanded instalment view = per-instalment fund return minus benchmark return<br>* ' + ALPHA_TREND_NOTE : ''}`, 'sipcalc-tbl', 'SIP_Comparison', benchCode ? benchIdLabel(benchCode) : '');
     // Repoint resultsTable's built-in PNG button to capture the full snapshot
     // (summary cards + table) instead of just the table, since we have both here.
     const tableHTMLWithPng = tableHTML.replace(
@@ -9855,7 +9947,8 @@ window.runCSR = async function() {
         const instals  = cfs.length - 1; // exclude redemption cashflow
         const ter = await getTER(f.schemeName).catch(() => null);
 
-        results.push({ name: f.schemeName, code: f.schemeCode, xirr, invested, worth, gain, alpha, cfs: instals, fStart, fEnd, ter });
+        const trend = benchNavArr ? calcAlphaTrend(navArr, benchNavArr, fStart, fEnd) : null;
+        results.push({ name: f.schemeName, code: f.schemeCode, xirr, invested, worth, gain, alpha, trend, cfs: instals, fStart, fEnd, ter });
       } catch(e) {}
       done++;
       statusEl.textContent = `${done} / ${total} funds loaded…`;
@@ -9921,6 +10014,7 @@ window.runCSR = async function() {
       <td style="${tdSt}color:${gainCol};">${r.gain>=0?'+':'−'}₹${fmtA(Math.abs(r.gain))}</td>
       <td style="${tdSt}">${terBadgeHTML(r.ter, plan.includes('direct') ? 'direct' : 'regular')}</td>
       ${hasBench ? `<td style="${tdSt}font-weight:700;color:${alphaCol};">${r.alpha !== null ? (r.alpha>0?'+':'')+r.alpha.toFixed(2)+'%' : '—'}</td>` : ''}
+      ${hasBench ? alphaTrendTD(r.trend, tdSt) : ''}
     </tr>`;
   };
 
@@ -9939,6 +10033,7 @@ window.runCSR = async function() {
     <td style="${tdSt}color:${avgGainCol};">${avgGain>=0?'+':'−'}₹${fmtA(Math.abs(avgGain))}</td>
     <td style="${tdSt}color:var(--text3);">—</td>
     ${hasBench ? `<td style="${tdSt}font-weight:700;color:${avgAlphaCol};">${avgAlpha !== null ? (avgAlpha>0?'+':'')+avgAlpha.toFixed(2)+'%' : '—'}</td>` : ''}
+    ${hasBench ? `<td style="${tdSt}color:var(--text3);">—</td>` : ''}
   </tr>`;
 
   const benchRow = hasBench ? `<tr style="background:rgba(232,170,46,0.06);">
@@ -9946,6 +10041,7 @@ window.runCSR = async function() {
     <td style="${tdStL}font-weight:600;color:var(--accent);">${_csrBenchName} (Benchmark)</td>
     <td style="${tdSt}font-weight:700;color:var(--accent);">${benchXIRR.toFixed(2)}%</td>
     <td style="${tdSt}color:var(--text3);">₹${fmtA(avgInvested)}</td>
+    <td style="${tdSt}color:var(--text3);">—</td>
     <td style="${tdSt}color:var(--text3);">—</td>
     <td style="${tdSt}color:var(--text3);">—</td>
     <td style="${tdSt}color:var(--text3);">—</td>
@@ -9996,6 +10092,7 @@ window.runCSR = async function() {
           <th style="${hdrSt}">Gain</th>
           <th style="${hdrSt}">TER</th>
           ${hasBench ? `<th style="${hdrSt}color:var(--accent);">Alpha</th>` : ''}
+          ${hasBench ? `<th style="${hdrSt}color:var(--accent);text-align:left;">Alpha Trend</th>` : ''}
         </tr></thead>
         <tbody>
           ${results.map((r, i) => row(r, i + 1)).join('')}
@@ -10007,6 +10104,7 @@ window.runCSR = async function() {
     </div><!-- end csr-snapshot-wrap -->
     <div style="margin-top:8px;font-size:9px;font-family:var(--mono);color:var(--text3);">
       * XIRR via Newton-Raphson · Monthly SIP on 1st of month · Click any row to open fund · Alpha = Fund XIRR − Benchmark XIRR<br>
+      ${hasBench ? '* ' + ALPHA_TREND_NOTE + '<br>' : ''}
       * TER: AMFI disclosure via community-mirrored source (not an official API) · "≈" = approximate name match, verify before client use
       ${ambiguousCount > 0 ? `<br>* ${ambiguousCount} fund${ambiguousCount>1?'s':''} in this category ${ambiguousCount>1?'were':'was'} excluded — their scheme name doesn't clearly state Direct or Regular, so plan type couldn't be reliably determined. Check the Fund page or ISIN directly if you need ${ambiguousCount>1?'them':'it'}.` : ''}
       ${bonusCount > 0 ? `<br>* ${bonusCount} Bonus-plan fund${bonusCount>1?'s':''} in this category ${bonusCount>1?'were':'was'} excluded — Bonus plans issue bonus units instead of compounding NAV like Growth plans, so ${bonusCount>1?'they are':'it is'} not directly comparable here.` : ''}
@@ -10320,7 +10418,7 @@ window.csrExportPDF = function() {
       <div class="hdr-right">VED Investment · ARN-253228<br>Vivek Vijaykumar Chawla<br>${new Date().toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}</div>
     </div>
     ${tableHTML}
-    <div class="footer">* XIRR via Newton-Raphson · Monthly SIP on 1st of month · Alpha = Fund XIRR − Benchmark XIRR<br><br>Mutual fund investments are subject to market risks, read all scheme related documents carefully. Past performance is not indicative of future returns. This category / mutual fund scheme may or may not be suitable as per your risk appetite.</div>
+    <div class="footer">* XIRR via Newton-Raphson · Monthly SIP on 1st of month · Alpha = Fund XIRR − Benchmark XIRR<br>${tableHTML.includes('Alpha Trend') ? '* ' + ALPHA_TREND_NOTE + '<br>' : ''}<br>Mutual fund investments are subject to market risks, read all scheme related documents carefully. Past performance is not indicative of future returns. This category / mutual fund scheme may or may not be suitable as per your risk appetite.</div>
   </body></html>`);
   win.document.close();
   setTimeout(() => win.print(), 600);
