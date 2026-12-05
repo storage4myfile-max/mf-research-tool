@@ -12208,20 +12208,45 @@ window.runCPTPR = async function() {
     ? ALWAYS_EX.filter(e => e !== 'dividend')
     : ALWAYS_EX;
 
-  let funds = allFunds.filter(f => {
+  // Every fund whose name matches the category gets a recorded "fate" so the
+  // results can answer "why isn't fund X in this list?" (see cptprFindFund).
+  const fate = {};
+  const funnel = { inCategory: 0, nameFiltered: 0, otherPlan: 0, stale: 0 };
+  const PLAN_NAMES = { direct_growth:'Direct Growth', regular_growth:'Regular Growth', direct_idcw:'Direct IDCW', regular_idcw:'Regular IDCW', direct_bonus:'Direct Bonus', regular_bonus:'Regular Bonus' };
+  let funds = [];
+  for (const f of allFunds) {
     const n = f.schemeName.toLowerCase();
-    if (!matchTerms.some(m => n.includes(m))) return false;
-    for (const ex of excludeTerms) if (n.includes(ex)) return false;
-    for (const ex of alwaysEx)     if (n.includes(ex)) return false;
-    return true;
-  }).map(f => ({ ...f, planType: detectPlanType(f.schemeName, f.schemeCode) }));
+    if (!matchTerms.some(m => n.includes(m))) continue;
+    funnel.inCategory++;
+    const exCat = excludeTerms.find(ex => n.includes(ex));
+    if (exCat) { fate[f.schemeCode] = `Left out: name contains "${exCat}" (treated as a neighbouring category)`; funnel.nameFiltered++; continue; }
+    const exAlways = alwaysEx.find(ex => n.includes(ex));
+    if (exAlways) { fate[f.schemeCode] = `Left out: name contains "${exAlways.trim()}" (index / ETF / FoF / IDCW / series filter)`; funnel.nameFiltered++; continue; }
+    funds.push({ ...f, planType: detectPlanType(f.schemeName, f.schemeCode) });
+  }
   const cptprAmbiguousCount = funds.filter(f => f.planType === 'ambiguous' || f.planType === 'ambiguous_idcw' || f.planType === 'ambiguous_bonus').length;
   const cptprPlanBase = plan.startsWith('direct') ? 'direct' : 'regular';
   const cptprBonusCount = funds.filter(f => f.planType === `${cptprPlanBase}_bonus`).length;
+  funds.forEach(f => {
+    if (f.planType === plan) return;
+    funnel.otherPlan++;
+    fate[f.schemeCode] = f.planType.startsWith('ambiguous')
+      ? "Left out: scheme name doesn't say Direct or Regular, so its plan can't be told"
+      : `Other plan variant (${PLAN_NAMES[f.planType] || f.planType}) — this run ranks ${plan === 'direct_growth' ? 'Direct Growth' : 'Regular Growth'}`;
+  });
   funds = funds.filter(f => f.planType === plan);
 
-  if (window._staleCodes?.size > 0)
-    funds = funds.filter(f => !window._staleCodes.has(String(f.schemeCode)));
+  // NOTE: this used to read window._staleCodes, which is never set (the set
+  // lives in a module-scoped variable), so the stale filter silently never
+  // applied here, unlike the Category SIP Ranker.
+  if (_staleCodes && _staleCodes.size > 0) {
+    funds = funds.filter(f => {
+      if (!_staleCodes.has(String(f.schemeCode))) return true;
+      fate[f.schemeCode] = 'Left out: no NAV update in the last 90 days (treated as closed / stale)';
+      funnel.stale++;
+      return false;
+    });
+  }
 
   if (!funds.length) {
     resultEl.innerHTML = `<div style="color:var(--text3);font-family:var(--mono);padding:16px;">No funds found.</div>`;
@@ -12258,8 +12283,9 @@ window.runCPTPR = async function() {
         } else {
           noRangeDataCount++;
           noRangeDataNames.push(f.schemeName);
+          fate[f.schemeCode] = 'Left out: no NAV covering this date range (launched after the start date, or closed before the end)';
         }
-      } catch(e) { fetchErrCount++; lastErr = e?.message || String(e); fetchErrNames.push(f.schemeName); }
+      } catch(e) { fetchErrCount++; lastErr = e?.message || String(e); fetchErrNames.push(f.schemeName); fate[f.schemeCode] = `Left out: NAV failed to load (${lastErr})`; }
       done++;
     }));
     statusEl.textContent = `Processing ${Math.min(done, funds.length)} / ${funds.length} funds…`;
@@ -12285,13 +12311,14 @@ window.runCPTPR = async function() {
   }
 
   results.sort((a, b) => b.pct - a.pct);
+  results.forEach((r, i) => { fate[r.code] = `Ranked #${i + 1} (${r.pct >= 0 ? '+' : ''}${r.pct.toFixed(2)}%)`; });
   const periodLabel = (custS && custE) ? 'Custom' : asOnVal ? `${_cptprPeriod} (As On ${new Date(asOnVal).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})})` : _cptprPeriod;
-  _cptprResults = { results, benchReturn, catVal, plan, amt, startDate, endDate, period: _cptprPeriod, periodLabel, benchName: _cptprBenchCode ? benchIdLabel(_cptprBenchCode, _cptprBenchName) : _cptprBenchName, cptprAmbiguousCount, cptprBonusCount, noRangeDataNames, fetchErrNames };
+  _cptprResults = { results, benchReturn, catVal, plan, amt, startDate, endDate, period: _cptprPeriod, periodLabel, benchName: _cptprBenchCode ? benchIdLabel(_cptprBenchCode, _cptprBenchName) : _cptprBenchName, cptprAmbiguousCount, cptprBonusCount, noRangeDataNames, fetchErrNames, fate, matchTerms, funnel: { ...funnel, ranked: results.length, noRange: noRangeDataCount, fetchErr: fetchErrCount, ambiguous: cptprAmbiguousCount } };
   statusEl.textContent = `✓ ${results.length} funds ranked`;
   cptprRenderResults(_cptprResults);
 };
 
-function cptprRenderResults({ results, benchReturn, catVal, plan, amt, startDate, endDate, period, periodLabel, benchName, cptprAmbiguousCount = 0, cptprBonusCount = 0, noRangeDataNames = [], fetchErrNames = [] }) {
+function cptprRenderResults({ results, benchReturn, catVal, plan, amt, startDate, endDate, period, periodLabel, benchName, cptprAmbiguousCount = 0, cptprBonusCount = 0, noRangeDataNames = [], fetchErrNames = [], funnel = null }) {
   const resultEl = document.getElementById('cptprResult');
   if (!resultEl) return;
 
@@ -12370,8 +12397,48 @@ function cptprRenderResults({ results, benchReturn, catVal, plan, amt, startDate
     </div>
   </div>`;
 
-  resultEl.innerHTML = header + exportBar + table;
+  // Where did the funds go? Stage-by-stage counts + a lookup for any single fund.
+  // Not part of the PNG/PDF exports (those build their own content).
+  let funnelBox = '';
+  if (funnel) {
+    const bits = [`${funnel.inCategory} names match "${catVal}"`];
+    if (funnel.nameFiltered) bits.push(`${funnel.nameFiltered} left out by name filters (index / ETF / FoF / IDCW …)`);
+    if (funnel.otherPlan)    bits.push(`${funnel.otherPlan} other plan variants (Direct / IDCW / Bonus / unclear)`);
+    if (funnel.stale)        bits.push(`${funnel.stale} closed or stale`);
+    if (funnel.noRange)      bits.push(`${funnel.noRange} no NAV in this date range`);
+    if (funnel.fetchErr)     bits.push(`${funnel.fetchErr} failed to load`);
+    bits.push(`<b style="color:var(--text);">${funnel.ranked} ranked</b>`);
+    funnelBox = `<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--border2);border-radius:8px;background:var(--surface2);font-family:var(--mono);font-size:10px;color:var(--text2);line-height:1.7;">
+      <div style="color:var(--text);font-weight:600;margin-bottom:4px;">Where did the funds go?</div>
+      <div>${bits.join(' &nbsp;→&nbsp; ')}</div>
+      <input type="text" id="cptpr-find" placeholder="Why isn't a fund here? Type part of its name, e.g. whiteoak" oninput="cptprFindFund(this.value)"
+        style="margin-top:10px;width:100%;max-width:420px;box-sizing:border-box;padding:7px 10px;background:var(--surface3);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:11px;">
+      <div id="cptpr-find-out" style="margin-top:8px;"></div>
+    </div>`;
+  }
+
+  resultEl.innerHTML = header + exportBar + table + funnelBox;
 }
+
+// Looks a fund up by name and says what happened to it in the last run.
+window.cptprFindFund = function(q) {
+  const out = document.getElementById('cptpr-find-out');
+  const d = _cptprResults;
+  if (!out || !d) return;
+  const t = (q || '').trim().toLowerCase();
+  if (t.length < 3) { out.innerHTML = ''; return; }
+  const hits = allFunds.filter(f => f.schemeName.toLowerCase().includes(t));
+  if (!hits.length) { out.innerHTML = `<div style="color:var(--text2);">No scheme name in the full fund list contains "${t.replace(/</g,'&lt;')}".</div>`; return; }
+  const terms = d.matchTerms || [d.catVal];
+  const esc = x => String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+  out.innerHTML = hits.slice(0, 15).map(f => {
+    const n = f.schemeName.toLowerCase();
+    const why = d.fate?.[f.schemeCode]
+      || (terms.some(m => n.includes(m)) ? 'Matched the category but no outcome was recorded' : `Not in this category: the name doesn't contain ${terms.map(m => '"' + m + '"').join(' or ')}`);
+    const good = /^Ranked/.test(why);
+    return `<div style="padding:4px 0;border-top:1px solid var(--border2);"><span style="color:var(--text);">${esc(f.schemeName)}</span> <span style="color:var(--text2);">· ${f.schemeCode}</span><br><span style="color:${good ? 'var(--positive)' : 'var(--accent)'};">${esc(why)}</span></div>`;
+  }).join('') + (hits.length > 15 ? `<div style="color:var(--text2);padding-top:4px;">…and ${hits.length - 15} more — type more of the name to narrow it down.</div>` : '');
+};
 
 // ── CPTPR EXPORT PNG ────────────────────────────────────────────────────────
 
