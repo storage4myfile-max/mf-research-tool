@@ -2308,6 +2308,7 @@ function _dedupeFundList(arr) {
 const ALLFUNDS_CACHE_KEY = 'mf_allfunds_cache_v1';
 const ALLFUNDS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let _allFundsFetchPromise = null;
+let _allFundsInfo = null; // { source, rawCount, ageMin } — shown in the Category PTP funnel box
 async function loadAllFundsOnce() {
   if (allFunds.length > 0) return allFunds;
   // A fetch (or cache read) is already in flight from another tool that
@@ -2323,6 +2324,7 @@ async function loadAllFundsOnce() {
         const cached = JSON.parse(cachedRaw);
         if (Array.isArray(cached?.data) && cached.data.length > 1000 && (Date.now() - cached.ts) < ALLFUNDS_CACHE_TTL_MS) {
           allFunds = _dedupeFundList(cached.data);
+          _allFundsInfo = { source: 'browser cache', rawCount: cached.data.length, ageMin: Math.round((Date.now() - cached.ts) / 60000) };
           return allFunds;
         }
       }
@@ -2335,6 +2337,7 @@ async function loadAllFundsOnce() {
     // upstream error body is a JSON object, not an array.
     if (!Array.isArray(data) || data.length < 1000) throw new Error('Malformed fund list response');
     allFunds = _dedupeFundList(data);
+    _allFundsInfo = { source: 'network (via proxy)', rawCount: data.length, ageMin: 0 };
     try { localStorage.setItem(ALLFUNDS_CACHE_KEY, JSON.stringify({ data, ts: Date.now() })); }
     catch (e) { /* quota/unavailable — in-memory cache still covers this session */ }
     return allFunds;
@@ -2345,6 +2348,29 @@ async function loadAllFundsOnce() {
   } finally {
     _allFundsFetchPromise = null;
   }
+}
+// Drops the browser-side copy of the fund list and loads it again.
+window.reloadFundList = async function() {
+  try { localStorage.removeItem(ALLFUNDS_CACHE_KEY); } catch (e) {}
+  allFunds = [];
+  const el = document.getElementById('cptpr-listinfo');
+  if (el) el.textContent = 'Reloading…';
+  try {
+    await loadAllFundsOnce();
+    if (el) el.innerHTML = fundListInfoHTML();
+    showToast(`Fund list reloaded: ${allFunds.length.toLocaleString('en-IN')} schemes`, 'success');
+  } catch (e) {
+    if (el) el.textContent = 'Reload failed: ' + e.message;
+    showToast('Could not reload fund list', 'error');
+  }
+};
+function fundListInfoHTML() {
+  const n = allFunds.length;
+  let maxCode = 0;
+  for (const f of allFunds) { const c = +f.schemeCode; if (c > maxCode) maxCode = c; }
+  const info = _allFundsInfo || {};
+  const src = info.source ? `${info.source}${info.source === 'browser cache' ? ` (${info.ageMin} min old)` : ''}` : 'unknown';
+  return `Fund list in use: <b style="color:var(--text);">${n.toLocaleString('en-IN')}</b> schemes · highest scheme code <b style="color:var(--text);">${maxCode}</b> · from ${src}`;
 }
 let selectedFund = null;
 let selectedMetricTab = 'returns';
@@ -12411,6 +12437,7 @@ function cptprRenderResults({ results, benchReturn, catVal, plan, amt, startDate
     funnelBox = `<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--border2);border-radius:8px;background:var(--surface2);font-family:var(--mono);font-size:10px;color:var(--text2);line-height:1.7;">
       <div style="color:var(--text);font-weight:600;margin-bottom:4px;">Where did the funds go?</div>
       <div>${bits.join(' &nbsp;→&nbsp; ')}</div>
+      <div style="margin-top:6px;"><span id="cptpr-listinfo">${fundListInfoHTML()}</span> <button class="btn btn-secondary" style="font-size:9px;padding:3px 8px;margin-left:6px;" onclick="reloadFundList()">↻ Reload list</button></div>
       <input type="text" id="cptpr-find" placeholder="Why isn't a fund here? Type part of its name, e.g. whiteoak" oninput="cptprFindFund(this.value)"
         style="margin-top:10px;width:100%;max-width:420px;box-sizing:border-box;padding:7px 10px;background:var(--surface3);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:11px;">
       <div id="cptpr-find-out" style="margin-top:8px;"></div>
