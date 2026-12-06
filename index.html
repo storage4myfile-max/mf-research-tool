@@ -2305,7 +2305,7 @@ function _dedupeFundList(arr) {
 // not one per tool. The TTL matches mfapi's own stated Cache-Control:
 // max-age=21600 (6h), so we're not holding data "fresher" than their own
 // cache headers promise anyway.
-const ALLFUNDS_CACHE_KEY = 'mf_allfunds_cache_v1';
+const ALLFUNDS_CACHE_KEY = 'mf_allfunds_cache_v2'; // v2: earlier copies were an incomplete list (newer funds missing)
 const ALLFUNDS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let _allFundsFetchPromise = null;
 let _allFundsInfo = null; // { source, rawCount, ageMin } — shown in the Category PTP funnel box
@@ -2330,7 +2330,8 @@ async function loadAllFundsOnce() {
       }
     } catch (e) { /* corrupt or unavailable localStorage — fall through to network */ }
 
-    const r = await fetch('https://mfapi-proxy.storage4myfile.workers.dev/mf');
+    // ?v=2 sidesteps any browser-cached copy of the old, incomplete list (the proxy ignores it)
+    const r = await fetch('https://mfapi-proxy.storage4myfile.workers.dev/mf?v=2');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     // Never accept (or persist for 6h) anything that isn't the real list — an
