@@ -2365,6 +2365,55 @@ window.reloadFundList = async function() {
     showToast('Could not reload fund list', 'error');
   }
 };
+// ─── PLAN-LESS SCHEME NAMES ──────────────────────────────────────────────
+// Some entries in the fund list (notably newer funds filled in from AMFI's list)
+// have a bare name like "WhiteOak Capital Multi Asset Allocation Fund" with no
+// "Regular/Direct", "Growth/IDCW" wording, so the plan can't be told from the
+// list alone. The per-fund /latest endpoint (tiny: meta + one NAV) returns the
+// full official name, so those funds are looked up once and remembered in the
+// browser (code -> full name) — later runs cost nothing.
+const FULLNAME_CACHE_KEY = 'mf_fullname_cache_v1';
+function _loadFullNames() { try { return JSON.parse(localStorage.getItem(FULLNAME_CACHE_KEY) || '{}') || {}; } catch (e) { return {}; } }
+function _saveFullNames(c) { try { localStorage.setItem(FULLNAME_CACHE_KEY, JSON.stringify(c)); } catch (e) {} }
+async function _fetchFullName(code) {
+  for (let a = 0; a < 3; a++) {
+    try {
+      const r = await fetch(`https://mfapi-proxy.storage4myfile.workers.dev/mf/${code}/latest`);
+      if (r.status === 429 || r.status >= 500) { await new Promise(res => setTimeout(res, 1200 * (a + 1))); continue; }
+      if (!r.ok) return null;
+      const j = await r.json();
+      return (j && j.meta && j.meta.scheme_name) || null;
+    } catch (e) { await new Promise(res => setTimeout(res, 600 * (a + 1))); }
+  }
+  return null;
+}
+// Mutates `funds` in place (schemeName + planType). Returns how many were looked up / still unresolved.
+async function resolvePlanNames(funds, statusEl) {
+  const isAmb = f => f.planType === 'ambiguous' || f.planType === 'ambiguous_idcw' || f.planType === 'ambiguous_bonus';
+  const cache = _loadFullNames();
+  let amb = funds.filter(isAmb);
+  let looked = 0;
+  const todo = amb.filter(f => !cache[f.schemeCode]);
+  const BATCH = 20;
+  for (let i = 0; i < todo.length; i += BATCH) {
+    const slice = todo.slice(i, i + BATCH);
+    if (statusEl) statusEl.textContent = `Looking up plan names… ${Math.min(i + BATCH, todo.length)} / ${todo.length}`;
+    await Promise.all(slice.map(async f => {
+      const nm = await _fetchFullName(f.schemeCode);
+      if (nm) { cache[f.schemeCode] = nm; looked++; }
+    }));
+    _saveFullNames(cache);
+  }
+  for (const f of amb) {
+    const full = cache[f.schemeCode];
+    if (full && full !== f.schemeName) {
+      f.schemeName = full;
+      f.planType = detectPlanType(full, f.schemeCode);
+    }
+  }
+  return { looked, unresolved: funds.filter(isAmb).length };
+}
+
 function fundListInfoHTML() {
   const n = allFunds.length;
   let maxCode = 0;
@@ -9862,6 +9911,7 @@ window.runCSR = async function() {
       return true;
     })
     .map(f => ({ ...f, planType: detectPlanType(f.schemeName, f.schemeCode) }));
+  await resolvePlanNames(funds, statusEl);
   const ambiguousCount = funds.filter(f => f.planType === 'ambiguous' || f.planType === 'ambiguous_idcw' || f.planType === 'ambiguous_bonus').length;
   const planBase = plan.startsWith('direct') ? 'direct' : 'regular';
   const bonusCount = funds.filter(f => f.planType === `${planBase}_bonus`).length;
@@ -12265,6 +12315,8 @@ window.runCPTPR = async function() {
     if (exAlways) { fate[f.schemeCode] = `Left out: name contains "${exAlways.trim()}" (index / ETF / FoF / IDCW / series filter)`; funnel.nameFiltered++; continue; }
     funds.push({ ...f, planType: detectPlanType(f.schemeName, f.schemeCode) });
   }
+  const _resolved = await resolvePlanNames(funds, statusEl);
+  funnel.looked = _resolved.looked;
   const cptprAmbiguousCount = funds.filter(f => f.planType === 'ambiguous' || f.planType === 'ambiguous_idcw' || f.planType === 'ambiguous_bonus').length;
   const cptprPlanBase = plan.startsWith('direct') ? 'direct' : 'regular';
   const cptprBonusCount = funds.filter(f => f.planType === `${cptprPlanBase}_bonus`).length;
@@ -12448,6 +12500,7 @@ function cptprRenderResults({ results, benchReturn, catVal, plan, amt, startDate
     if (funnel.stale)        bits.push(`${funnel.stale} closed or stale`);
     if (funnel.noRange)      bits.push(`${funnel.noRange} no NAV in this date range`);
     if (funnel.fetchErr)     bits.push(`${funnel.fetchErr} failed to load`);
+    if (funnel.looked) bits.splice(1, 0, `${funnel.looked} had no plan wording in the list name, looked up individually`);
     bits.push(`<b style="color:var(--text);">${funnel.ranked} ranked</b>`);
     funnelBox = `<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--border2);border-radius:8px;background:var(--surface2);font-family:var(--mono);font-size:10px;color:var(--text2);line-height:1.7;">
       <div style="color:var(--text);font-weight:600;margin-bottom:4px;">Where did the funds go?</div>
