@@ -11266,20 +11266,34 @@ function renderWatchlistTable() {
     const ytdColor = fYtdPct!=null ? (fYtdPct > 0 ? '#2dd4a0' : fYtdPct < 0 ? '#f05c78' : 'var(--text)') : mutedCol;
     const cyColor  = fCyPct !=null ? (fCyPct  > 0 ? '#2dd4a0' : fCyPct  < 0 ? '#f05c78' : 'var(--text)') : mutedCol;
 
+    // Alpha is only meaningful if fund and benchmark are measured to the SAME
+    // NAV date. If the benchmark's latest NAV is older (late NAV posting),
+    // fund-vs-benchmark would compare different days, so show "—" instead.
+    const sameDay = (a, b) => a && b && a.getTime() === b.getTime();
+    const fDate = f1d ? f1d.date : null;
+    const lagTip = d => `Not shown: the benchmark's latest NAV is dated ${fmtDate(d)} but the fund's is ${fmtDate(fDate)}, so alpha would compare different days.`;
+    const lag1d  = !!(b1d  && fDate && !sameDay(b1d.date, fDate));
+    const lagYtd = !!(bYtd && fYtd && !sameDay(bYtd.endDate, fYtd.endDate));
+    const lagCy  = !!(bCy  && fCy  && !sameDay(bCy.endDate,  fCy.endDate));
+    const lagDate = lag1d ? b1d.date : lagYtd ? bYtd.endDate : lagCy ? bCy.endDate : null;
+    const alphaTip = lag1d ? lagTip(b1d.date) : '';
+    const ytdAlphaTip = lagYtd ? lagTip(bYtd.endDate) : '';
+    const cyAlphaTip = lagCy ? lagTip(bCy.endDate) : '';
+
     let alphaStr = '—', alphaColor = mutedCol;
-    if (f1d && b1d) {
+    if (f1d && b1d && !lag1d) {
       const alpha = f1d.pct - b1d.pct;
       alphaStr  = `${alpha > 0 ? '+' : ''}${alpha.toFixed(3)}%`;
       alphaColor = alpha > 0 ? '#2dd4a0' : alpha < 0 ? '#f05c78' : 'var(--text)';
     }
     let ytdAlphaStr = '—', ytdAlphaColor = mutedCol;
-    if (fYtdPct!=null && bYtdPct!=null) {
+    if (fYtdPct!=null && bYtdPct!=null && !lagYtd) {
       const a = fYtdPct - bYtdPct;
       ytdAlphaStr = `${a > 0 ? '+' : ''}${a.toFixed(2)}%`;
       ytdAlphaColor = a > 0 ? '#2dd4a0' : a < 0 ? '#f05c78' : 'var(--text)';
     }
     let cyAlphaStr = '—', cyAlphaColor = mutedCol;
-    if (fCyPct!=null && bCyPct!=null) {
+    if (fCyPct!=null && bCyPct!=null && !lagCy) {
       const a = fCyPct - bCyPct;
       cyAlphaStr = `${a > 0 ? '+' : ''}${a.toFixed(2)}%`;
       cyAlphaColor = a > 0 ? '#2dd4a0' : a < 0 ? '#f05c78' : 'var(--text)';
@@ -11297,15 +11311,15 @@ function renderWatchlistTable() {
       <td style="${tdS}text-align:left;color:${mutedCol};">${i+1}</td>
       <td style="${tdS}text-align:left;max-width:260px;overflow:hidden;text-overflow:ellipsis;">
         <div style="font-size:11px;color:var(--text);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${f.schemeName}">${f.schemeName}</div>
-        <div style="font-size:9px;color:${mutedCol};margin-top:1px;">${f.schemeCode}${benchLabel ? ' · vs ' + benchLabel : ''}</div>
+        <div style="font-size:9px;color:${mutedCol};margin-top:1px;">${f.schemeCode}${benchLabel ? ' · vs ' + benchLabel : ''}${lagDate ? ` <span style="color:#e8aa2e;" title="${lagTip(lagDate)}">⚠ benchmark NAV dated ${fmtDate(lagDate)}</span>` : ''}</div>
       </td>
       <td style="${tdS}">${navStr}</td>
       <td style="${tdS}font-weight:700;color:${fColor};">${fPctStr}</td>
-      <td style="${tdS}color:${alphaColor};">${alphaStr}</td>
+      <td style="${tdS}color:${alphaColor};" title="${alphaTip}">${alphaStr}</td>
       <td style="${tdS}font-weight:700;color:${ytdColor};">${ytdStr}</td>
-      <td style="${tdS}color:${ytdAlphaColor};">${ytdAlphaStr}</td>
+      <td style="${tdS}color:${ytdAlphaColor};" title="${ytdAlphaTip}">${ytdAlphaStr}</td>
       <td style="${tdS}font-weight:700;color:${cyColor};">${cyStr}</td>
-      <td style="${tdS}color:${cyAlphaColor};">${cyAlphaStr}</td>
+      <td style="${tdS}color:${cyAlphaColor};" title="${cyAlphaTip}">${cyAlphaStr}</td>
       <td style="${tdS}color:${mutedCol};font-size:10px;">${asOf}</td>
       <td style="${tdS}">
         <button onmousedown="confirmRemoveFromWatchlist('${f.schemeCode}',\`${escN}\`,event)"
@@ -11344,7 +11358,7 @@ function renderWatchlistTable() {
     <div style="padding:8px 14px;border-top:1px solid var(--border2);">
       <span style="font-family:var(--mono);font-size:9px;color:var(--text2);">
         1D Δ = (latest NAV − previous NAV) / previous NAV × 100 &nbsp;·&nbsp; ${ytdLabel} = FY-to-date from 1 Apr ${fyStartYear} (${basisNote}) &nbsp;·&nbsp; ${cyLabel} = calendar-year-to-date from 1 Jan ${cyStart.getFullYear()} (${basisNote})
-        &nbsp;·&nbsp; Alpha columns = Fund% − Benchmark% over the matching window (benchmark shown under each fund name) &nbsp;·&nbsp; Green = outperform / gain · Red = underperform / loss
+        &nbsp;·&nbsp; Alpha columns = Fund% − Benchmark% over the matching window (benchmark shown under each fund name; shows — with a ⚠ if the benchmark's latest NAV is older than the fund's) &nbsp;·&nbsp; Green = outperform / gain · Red = underperform / loss
       </span>
     </div>
   </div>`;
